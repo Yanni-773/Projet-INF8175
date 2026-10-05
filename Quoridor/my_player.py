@@ -14,6 +14,12 @@ class _SearchState(GameStateQuoridor):
     def _graph(self):
         if hasattr(self, '_adjacency'):
             return self._adjacency
+        key = (self.rep.dimension, frozenset(self.rep.walls))
+        shared = getattr(self, '_shared', None)
+        if shared is not None and key in shared['graphs']:
+            shared['graph_hits'] += 1
+            self._adjacency, self._distances = shared['graphs'][key]
+            return self._adjacency
         n = self.rep.dimension
         blocked = set()
         for w in self.rep.walls:
@@ -32,6 +38,13 @@ class _SearchState(GameStateQuoridor):
                                  if 0 <= r+dr < n and 0 <= c+dc < n
                                  and (a, (r+dr, c+dc)) not in blocked)
         self._adjacency = graph
+        self._distances = {}
+        if shared is not None:
+            shared['graph_builds'] += 1
+            # Limite du nombre de topologies gardees en memoire.
+            if len(shared['graphs']) >= 512:
+                shared['graphs'].pop(next(iter(shared['graphs'])))
+            shared['graphs'][key] = (graph, self._distances)
         return graph
 
     def _shortest_path(self, player):
@@ -65,6 +78,7 @@ class _SearchState(GameStateQuoridor):
         board = BoardQuoridor(positions, walls, remaining, dimension=self.rep.dimension)
         scores = {p.id: float(positions[p.id][0] == p.get_goal_row()) for p in self.players}
         child = _SearchState(scores, self.compute_next_player(), self.players, board, self.step+1)
+        child._shared = getattr(self, '_shared', None)
         if kind == 'move':
             child._adjacency = self._graph()
             child._distances = getattr(self, '_distances', {})
@@ -94,42 +108,75 @@ class _SearchState(GameStateQuoridor):
 
 
 class MyPlayer(PlayerQuoridor):
-    """
-    Player class for Quoridor game
-
-    Attributes:
-        piece_type (str): piece type of the player
+    """V2 : cache de positions, evaluation tactique et recherche iterative.
     """
 
-    def __init__(self, piece_type, goal_row=0, name='V1', *args, **kwargs):
-        """
-        Initialize the PlayerQuoridor instance.
-
-        Args:
-            piece_type (str): Type of the player's game piece
-            goal_row (int): The row the player wants to reach
-            name (str, optional): Name of the player (default is "bob")
-        """
+    def __init__(self, piece_type, goal_row=0, name='V2', *args, **kwargs):
         super().__init__(piece_type, goal_row, name, *args, **kwargs)
         self._max_seconds = 2.0
-        self._max_depth = 3
+        self._max_depth = 5
         self._wall_width = 8
+        # meme agent sans sa table.
+        self._use_tt = True
 
     def _check_time(self):
         if perf_counter() >= self._deadline:
             raise _TimeUp
 
+    def _moves_for(self, state, player):
+        graph = state._graph()
+        start = state.rep.pawn_positions[player.id]
+        opponent = next(p for p in state.players if p.id != player.id)
+        occupied = state.rep.pawn_positions[opponent.id]
+        result = []
+        for near in graph[start]:
+            if near != occupied:
+                result.append(near)
+                continue
+            dr, dc = near[0]-start[0], near[1]-start[1]
+            beyond = (near[0]+dr, near[1]+dc)
+            if beyond in graph[near]:
+                result.append(beyond)
+            else:
+                for dest in graph[near]:
+                    if (dest[0]-near[0])*dr + (dest[1]-near[1])*dc == 0:
+                        result.append(dest)
+        return result
+
+    def _features(self, state, player):
+        """distance BFS ignorant le pion adverse.
+        """
+        raw_distance = state._shortest_path(player)
+        distances = state._distances[player.get_goal_row()]
+        moves = self._moves_for(state, player)
+        if not moves:
+            return raw_distance+2, 0, False
+        lengths = [1+distances[dest] for dest in moves]
+        best = min(lengths)
+        options = sum(length == best for length in lengths)
+        immediate_win = any(dest[0] == player.get_goal_row() for dest in moves)
+        return best, options, immediate_win
+
     def _evaluate(self, state):
-        me = next(p for p in state.players if p.id == self._me)
-        opponent = next(p for p in state.players if p.id != self._me)
-        if state.rep.pawn_positions[me.id][0] == me.get_goal_row():
-            return 100000 - state.step
-        if state.rep.pawn_positions[opponent.id][0] == opponent.get_goal_row():
-            return -100000 + state.step
-        mine = state._shortest_path(me)
-        theirs = state._shortest_path(opponent)
-        return 100 * (theirs - mine) + 8 * (state.rep.remaining_walls[me.id]
-                                                       - state.rep.remaining_walls[opponent.id])
+        self._stats['evaluations'] += 1
+        me, opponent = self._players
+        for player, sign in ((me, 1), (opponent, -1)):
+            if state.rep.pawn_positions[player.id][0] == player.get_goal_row():
+                return sign * (100000-state.step)
+        mine, my_options, my_win = self._features(state, me)
+        theirs, their_options, their_win = self._features(state, opponent)
+        if state.active_player.id == me.id and my_win:
+            return 100000-state.step-1
+        if state.active_player.id == opponent.id and their_win:
+            return -100000+state.step+1
+        reserve = state.rep.remaining_walls[me.id]-state.rep.remaining_walls[opponent.id]
+        return 100*(theirs-mine) + 8*reserve + 3*(my_options-their_options)
+
+    def _position_key(self, state):
+        return (state.rep.dimension, state.step, state.active_player.id,
+                tuple(state.rep.pawn_positions[p.id] for p in self._players),
+                tuple(state.rep.remaining_walls[p.id] for p in self._players),
+                frozenset(state.rep.walls))
 
     def _children(self, state):
         maximizing = state.active_player.id == self._me
@@ -137,7 +184,10 @@ class MyPlayer(PlayerQuoridor):
         for action in state._legal_moves():
             self._check_time()
             child = state.apply_action(action)
-            moves.append((self._evaluate(child), action, child))
+            score = self._evaluate(child)
+            if child.scores[state.active_player.id] == 1:
+                return [(score, action, child)]
+            moves.append((score, action, child))
         if state.rep.remaining_walls[state.active_player.id] > 0:
             n = state.rep.dimension
             for orient in Orientation:
@@ -146,76 +196,113 @@ class MyPlayer(PlayerQuoridor):
                 for r in rows:
                     for c in cols:
                         self._check_time()
-                        wall = Wall(r, c, orient)
-                        if state._is_wall_legal(wall):
-                            action = StatelessAction({'type': 'horizontal' if orient == Orientation.HORIZONTAL else 'vertical',
-                                                      'destination': (r, c)})
+                        if state._is_wall_legal(Wall(r, c, orient)):
+                            kind = 'horizontal' if orient == Orientation.HORIZONTAL else 'vertical'
+                            action = StatelessAction({'type': kind, 'destination': (r, c)})
                             child = state.apply_action(action)
                             walls.append((self._evaluate(child), action, child))
-        walls.sort(key=lambda x: x[0], reverse=maximizing)
+        walls.sort(key=lambda item: item[0], reverse=maximizing)
         choices = moves + walls[:self._wall_width]
-        choices.sort(key=lambda x: x[0], reverse=maximizing)
+        choices.sort(key=lambda item: item[0], reverse=maximizing)
+        previous = self._best_moves.get(self._position_key(state))
+        if previous is not None:
+            choices.sort(key=lambda item: item[1].data != previous)
         return choices
 
     def _search(self, state, depth, alpha, beta):
         self._check_time()
+        self._stats['nodes'] += 1
         if depth == 0 or state.is_done():
             return self._evaluate(state)
+        position = self._position_key(state)
+        # Profondeur exacte
+        key = (position, depth)
+        alpha_initial, beta_initial = alpha, beta
+        entry = self._table.get(key) if self._use_tt else None
+        if entry is not None:
+            self._stats['tt_hits'] += 1
+            score, flag = entry
+            if flag == 'EXACT':
+                return score
+            if flag == 'LOWER':
+                alpha = max(alpha, score)
+            else:
+                beta = min(beta, score)
+            if alpha >= beta:
+                self._stats['tt_cutoffs'] += 1
+                return score
         maximizing = state.active_player.id == self._me
         value = float('-inf') if maximizing else float('inf')
-        for _, _, child in self._children(state):
+        best = None
+        for _, action, child in self._children(state):
             score = self._search(child, depth-1, alpha, beta)
+            if best is None or (score > value if maximizing else score < value):
+                value, best = score, action.data
             if maximizing:
-                value = max(value, score)
                 alpha = max(alpha, value)
             else:
-                value = min(value, score)
                 beta = min(beta, value)
             if alpha >= beta:
+                self._stats['ab_cutoffs'] += 1
                 break
+        if best is None:
+            return self._evaluate(state)
+        if self._use_tt and len(self._table) < 20000:
+            flag = 'UPPER' if value <= alpha_initial else 'LOWER' if value >= beta_initial else 'EXACT'
+            self._table[key] = (value, flag)
+            self._best_moves[position] = best
         return value
 
-    def compute_action(self, current_state, remaining_time=15*60, **kwargs):
-
-        """
-        Use the minimax algorithm to choose the best action based on the heuristic evaluation of game states.
-
-        Args:
-            current_state (GameStateQuoridor): The current game state.
-
-        Returns:
-            Action: The best action as determined by minimax.
-        """
-        start = perf_counter()
+    def _prepare(self, current_state, remaining_time):
+        self._started = perf_counter()
+        self._deadline = self._started + min(self._max_seconds, max(0.0, float(remaining_time))/60)
         self._me = current_state.active_player.id
+        me = next(p for p in current_state.players if p.id == self._me)
+        opponent = next(p for p in current_state.players if p.id != self._me)
+        self._players = (me, opponent)
+        self._table, self._best_moves = {}, {}
+        self._stats = dict(nodes=0, evaluations=0, tt_hits=0, tt_cutoffs=0,
+                           ab_cutoffs=0, completed_depth=0)
+        shared = dict(graphs={}, graph_hits=0, graph_builds=0)
         state = _SearchState(current_state.scores, current_state.active_player,
                              current_state.players, current_state.rep, current_state.step)
+        state._shared = shared
+        return state
+
+    def compute_action(self, current_state, remaining_time=15*60, **kwargs):
+        state = self._prepare(current_state, remaining_time)
         moves = state._legal_moves()
         if not moves:
             return next(current_state.generate_possible_stateless_actions())
-        best = max(moves, key=lambda a: self._evaluate(state.apply_action(a)))
-        if state.apply_action(best).is_done():
-            return best
-        budget = min(self._max_seconds, max(0.0, float(remaining_time)) / 60)
-        self._deadline = start + budget
-        self._completed_depth = 0
-        try:
-            choices = self._children(state)
-            best = choices[0][1]
-            self._completed_depth = 1
-            for depth in range(2, self._max_depth+1):
-                iteration_best, iteration_score = best, float('-inf')
-                choices.sort(key=lambda x: x[1].data != best.data)
-                for _, action, child in choices:
-                    score = self._search(child, depth-1, iteration_score, float('inf'))
-                    if score > iteration_score:
-                        iteration_score, iteration_best = score, action
-                best = iteration_best
-                self._completed_depth = depth
-        except _TimeUp:
-            pass
+        # Repli disponible
+        fallback = max(moves, key=lambda a: self._evaluate(state.apply_action(a)))
+        best = fallback
+        if not state.apply_action(best).is_done():
+            try:
+                choices = self._children(state)
+                best = choices[0][1]
+                self._stats['completed_depth'] = 1
+                for depth in range(2, self._max_depth+1):
+                    iteration_best, iteration_score = best, float('-inf')
+                    choices.sort(key=lambda item: item[1].data != best.data)
+                    for _, action, child in choices:
+                        score = self._search(child, depth-1, iteration_score, float('inf'))
+                        if score > iteration_score:
+                            iteration_score, iteration_best = score, action
+                    best = iteration_best
+                    self._stats['completed_depth'] = depth
+                    if abs(iteration_score) > 90000:
+                        break
+            except _TimeUp:
+                pass
         if best.data['type'] != 'move':
             orient = Orientation.HORIZONTAL if best.data['type'] == 'horizontal' else Orientation.VERTICAL
             if not current_state._is_wall_legal(Wall(*best.data['destination'], orient)):
-                return max(moves, key=lambda a: self._evaluate(state.apply_action(a)))
+                best = fallback
+        self._stats['graph_hits'] = state._shared['graph_hits']
+        self._stats['graph_builds'] = state._shared['graph_builds']
+        self._stats['elapsed_seconds'] = perf_counter()-self._started
+        self._completed_depth = self._stats['completed_depth']
+        self._table.clear()
+        self._best_moves.clear()
         return best
