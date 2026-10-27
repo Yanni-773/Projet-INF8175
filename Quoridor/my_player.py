@@ -82,6 +82,28 @@ class _SearchState(GameStateQuoridor):
         if kind == 'move':
             child._adjacency = self._graph()
             child._distances = getattr(self, '_distances', {})
+        else:
+            # Un mur retire seulement deux aretes : conserver toutes les autres.
+            key = (board.dimension, frozenset(walls))
+            shared = child._shared
+            cached = shared['graphs'].get(key) if shared is not None else None
+            if cached is not None:
+                shared['graph_hits'] += 1
+                child._adjacency, child._distances = cached
+            else:
+                graph = self._graph().copy()
+                r, c = dest
+                edges = ([((r-1,c+i),(r,c+i)) for i in (0,1)] if kind == 'horizontal'
+                         else [((r+i,c-1),(r+i,c)) for i in (0,1)])
+                for a, b in edges:
+                    graph[a] = tuple(v for v in graph[a] if v != b)
+                    graph[b] = tuple(v for v in graph[b] if v != a)
+                child._adjacency, child._distances = graph, {}
+                if shared is not None:
+                    shared['graph_builds'] += 1
+                    if len(shared['graphs']) >= 512:
+                        shared['graphs'].pop(next(iter(shared['graphs'])))
+                    shared['graphs'][key] = (graph, child._distances)
         return child
 
     def _is_wall_legal(self, wall):
@@ -108,10 +130,12 @@ class _SearchState(GameStateQuoridor):
 
 
 class MyPlayer(PlayerQuoridor):
-    """V2 : cache de positions, evaluation tactique et recherche iterative.
+    """V3 : distances stables, choix de murs elargi et cache des successeurs.
+
+    Recherche selective : les murs non retenus ne sont pas explores.
     """
 
-    def __init__(self, piece_type, goal_row=0, name='V2', *args, **kwargs):
+    def __init__(self, piece_type, goal_row=0, name='V3', *args, **kwargs):
         super().__init__(piece_type, goal_row, name, *args, **kwargs)
         self._max_seconds = 2.0
         self._max_depth = 5
@@ -163,14 +187,16 @@ class MyPlayer(PlayerQuoridor):
         for player, sign in ((me, 1), (opponent, -1)):
             if state.rep.pawn_positions[player.id][0] == player.get_goal_row():
                 return sign * (100000-state.step)
-        mine, my_options, my_win = self._features(state, me)
-        theirs, their_options, their_win = self._features(state, opponent)
-        if state.active_player.id == me.id and my_win:
-            return 100000-state.step-1
-        if state.active_player.id == opponent.id and their_win:
-            return -100000+state.step+1
+        mine = state._shortest_path(me)
+        theirs = state._shortest_path(opponent)
+        active = state.active_player
+        if any(dest[0] == active.get_goal_row() for dest in self._moves_for(state, active)):
+            return (1 if active.id == me.id else -1) * (100000-state.step-1)
         reserve = state.rep.remaining_walls[me.id]-state.rep.remaining_walls[opponent.id]
-        return 100*(theirs-mine) + 8*reserve + 3*(my_options-their_options)
+        def stock(w):
+            return 150*min(w,1) + 100*min(max(w-1,0),1) + 80*min(max(w-2,0),1) + 20*max(w-3,0)
+        value = stock(state.rep.remaining_walls[me.id])-stock(state.rep.remaining_walls[opponent.id])
+        return 100*(theirs-mine) + value
 
     def _position_key(self, state):
         return (state.rep.dimension, state.step, state.active_player.id,
@@ -179,6 +205,15 @@ class MyPlayer(PlayerQuoridor):
                 frozenset(state.rep.walls))
 
     def _children(self, state):
+        position = self._position_key(state)
+        cached = self._successors.get(position)
+        if cached is not None:
+            self._stats['successor_hits'] += 1
+            choices = list(cached)
+            previous = self._best_moves.get(position)
+            if previous is not None:
+                choices.sort(key=lambda item: item[1].data != previous)
+            return choices
         maximizing = state.active_player.id == self._me
         moves, walls = [], []
         for action in state._legal_moves():
@@ -202,11 +237,14 @@ class MyPlayer(PlayerQuoridor):
                             child = state.apply_action(action)
                             walls.append((self._evaluate(child), action, child))
         walls.sort(key=lambda item: item[0], reverse=maximizing)
-        choices = moves + walls[:self._wall_width]
+        width = 16 if state.step == self._root_step else self._wall_width
+        choices = moves + walls[:width]
         choices.sort(key=lambda item: item[0], reverse=maximizing)
         previous = self._best_moves.get(self._position_key(state))
         if previous is not None:
             choices.sort(key=lambda item: item[1].data != previous)
+        if len(self._successors) < 384:
+            self._successors[position] = tuple(choices)
         return choices
 
     def _search(self, state, depth, alpha, beta):
@@ -261,7 +299,9 @@ class MyPlayer(PlayerQuoridor):
         opponent = next(p for p in current_state.players if p.id != self._me)
         self._players = (me, opponent)
         self._table, self._best_moves = {}, {}
-        self._stats = dict(nodes=0, evaluations=0, tt_hits=0, tt_cutoffs=0,
+        self._successors = {}
+        self._root_step = current_state.step
+        self._stats = dict(successor_hits=0, nodes=0, evaluations=0, tt_hits=0, tt_cutoffs=0,
                            ab_cutoffs=0, completed_depth=0)
         shared = dict(graphs={}, graph_hits=0, graph_builds=0)
         state = _SearchState(current_state.scores, current_state.active_player,
@@ -303,6 +343,7 @@ class MyPlayer(PlayerQuoridor):
         self._stats['graph_builds'] = state._shared['graph_builds']
         self._stats['elapsed_seconds'] = perf_counter()-self._started
         self._completed_depth = self._stats['completed_depth']
+        self._successors.clear()
         self._table.clear()
         self._best_moves.clear()
         return best
