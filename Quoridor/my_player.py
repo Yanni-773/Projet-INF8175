@@ -1,6 +1,7 @@
 # Authors: Yanni Si-Hocine (2215653) & Rami Medjdoubi (2208273)
 
 from collections import deque
+from itertools import count
 from time import perf_counter
 from actions_quoridor import Orientation, Wall, StatelessAction
 from board_quoridor import BoardQuoridor
@@ -130,15 +131,15 @@ class _SearchState(GameStateQuoridor):
 
 
 class MyPlayer(PlayerQuoridor):
-    """V3 : distances stables, choix de murs elargi et cache des successeurs.
+    """V4 : filtrer les murs simulés selon un plus court chemin adverse
+    et approfondir la recherche tant qu'il reste du temps.""
 
     Recherche selective : les murs non retenus ne sont pas explores.
     """
 
-    def __init__(self, piece_type, goal_row=0, name='V3', *args, **kwargs):
+    def __init__(self, piece_type, goal_row=0, name='V4', *args, **kwargs):
         super().__init__(piece_type, goal_row, name, *args, **kwargs)
         self._max_seconds = 2.0
-        self._max_depth = 5
         self._wall_width = 8
         # meme agent sans sa table.
         self._use_tt = True
@@ -187,12 +188,15 @@ class MyPlayer(PlayerQuoridor):
         for player, sign in ((me, 1), (opponent, -1)):
             if state.rep.pawn_positions[player.id][0] == player.get_goal_row():
                 return sign * (100000-state.step)
+        # Le pion adverse bouge : ne pas compter un saut hypothetique futur
+        # comme un gain permanent de distance pour les deux joueurs.
         mine = state._shortest_path(me)
         theirs = state._shortest_path(opponent)
         active = state.active_player
         if any(dest[0] == active.get_goal_row() for dest in self._moves_for(state, active)):
             return (1 if active.id == me.id else -1) * (100000-state.step-1)
         reserve = state.rep.remaining_walls[me.id]-state.rep.remaining_walls[opponent.id]
+        # Les derniers murs permettent encore de repondre a une menace.
         def stock(w):
             return 150*min(w,1) + 100*min(max(w-1,0),1) + 80*min(max(w-2,0),1) + 20*max(w-3,0)
         value = stock(state.rep.remaining_walls[me.id])-stock(state.rep.remaining_walls[opponent.id])
@@ -203,6 +207,25 @@ class MyPlayer(PlayerQuoridor):
                 tuple(state.rep.pawn_positions[p.id] for p in self._players),
                 tuple(state.rep.remaining_walls[p.id] for p in self._players),
                 frozenset(state.rep.walls))
+
+    def _murs_sur_trajet(self, state):
+        """Placements qui coupent au moins un passage d'un court trajet adverse."""
+        adversaire = state.compute_next_player()
+        state._shortest_path(adversaire)
+        distance = state._distances[adversaire.get_goal_row()]
+        case = state.rep.pawn_positions[adversaire.id]
+        murs = set()
+        while distance[case] > 0:
+            suivante = next(v for v in state._graph()[case] if distance[v] == distance[case] - 1)
+            r, c = case
+            if r != suivante[0]:  # déplacement vertical : deux murs horizontaux possibles
+                ligne = max(r, suivante[0])
+                murs.update(Wall(ligne, col, Orientation.HORIZONTAL) for col in (c-1, c))
+            else:
+                colonne = max(c, suivante[1])
+                murs.update(Wall(lig, colonne, Orientation.VERTICAL) for lig in (r-1, r))
+            case = suivante
+        return murs
 
     def _children(self, state):
         position = self._position_key(state)
@@ -224,6 +247,7 @@ class MyPlayer(PlayerQuoridor):
                 return [(score, action, child)]
             moves.append((score, action, child))
         if state.rep.remaining_walls[state.active_player.id] > 0:
+            cibles = None if state.step == self._root_step else self._murs_sur_trajet(state)
             n = state.rep.dimension
             for orient in Orientation:
                 rows = range(1, n) if orient == Orientation.HORIZONTAL else range(n-1)
@@ -231,12 +255,16 @@ class MyPlayer(PlayerQuoridor):
                 for r in rows:
                     for c in cols:
                         self._check_time()
-                        if state._is_wall_legal(Wall(r, c, orient)):
+                        mur = Wall(r, c, orient)
+                        if cibles is not None and mur not in cibles:
+                            continue
+                        if state._is_wall_legal(mur):
                             kind = 'horizontal' if orient == Orientation.HORIZONTAL else 'vertical'
                             action = StatelessAction({'type': kind, 'destination': (r, c)})
                             child = state.apply_action(action)
                             walls.append((self._evaluate(child), action, child))
         walls.sort(key=lambda item: item[0], reverse=maximizing)
+        # Plus de largeur a la racine, sans multiplier tous les niveaux.
         width = 16 if state.step == self._root_step else self._wall_width
         choices = moves + walls[:width]
         choices.sort(key=lambda item: item[0], reverse=maximizing)
@@ -322,7 +350,7 @@ class MyPlayer(PlayerQuoridor):
                 choices = self._children(state)
                 best = choices[0][1]
                 self._stats['completed_depth'] = 1
-                for depth in range(2, self._max_depth+1):
+                for depth in count(2):  # continuer tant que le budget permet un niveau complet
                     iteration_best, iteration_score = best, float('-inf')
                     choices.sort(key=lambda item: item[1].data != best.data)
                     for _, action, child in choices:
