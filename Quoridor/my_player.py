@@ -48,6 +48,30 @@ class _SearchState(GameStateQuoridor):
             shared['graphs'][key] = (graph, self._distances)
         return graph
 
+    def _destinations(self, player):
+        graph = self._graph()
+        start = self.rep.pawn_positions[player.id]
+        opponent = next(p for p in self.players if p.id != player.id)
+        occupied = self.rep.pawn_positions[opponent.id]
+        result = []
+        for near in graph[start]:
+            if near != occupied:
+                result.append(near)
+                continue
+            dr, dc = near[0]-start[0], near[1]-start[1]
+            beyond = (near[0]+dr, near[1]+dc)
+            if beyond in graph[near]:
+                result.append(beyond)
+            else:
+                for dest in graph[near]:
+                    if (dest[0]-near[0])*dr + (dest[1]-near[1])*dc == 0:
+                        result.append(dest)
+        return result
+
+    def _legal_moves(self):
+        return [StatelessAction({'type': 'move', 'destination': dest})
+                for dest in self._destinations(self.active_player)]
+
     def _shortest_path(self, player):
         if not hasattr(self, '_distances'):
             self._distances = {}
@@ -131,17 +155,16 @@ class _SearchState(GameStateQuoridor):
 
 
 class MyPlayer(PlayerQuoridor):
-    """V4 : filtrer les murs simulés selon un plus court chemin adverse
-    et approfondir la recherche tant qu'il reste du temps.""
+    """V5 : deplacements sur le graphe, priorite a la progression en cas
+    d'egalite et davantage de temps pour approfondir la recherche.
 
-    Recherche selective : les murs non retenus ne sont pas explores.
+    la selection des murs et les poids d'evaluation restent ceux de la V4.
     """
 
-    def __init__(self, piece_type, goal_row=0, name='V4', *args, **kwargs):
+    def __init__(self, piece_type, goal_row=0, name='V5', *args, **kwargs):
         super().__init__(piece_type, goal_row, name, *args, **kwargs)
-        self._max_seconds = 2.0
+        self._max_seconds = 10.0
         self._wall_width = 8
-        # meme agent sans sa table.
         self._use_tt = True
 
     def _check_time(self):
@@ -149,24 +172,7 @@ class MyPlayer(PlayerQuoridor):
             raise _TimeUp
 
     def _moves_for(self, state, player):
-        graph = state._graph()
-        start = state.rep.pawn_positions[player.id]
-        opponent = next(p for p in state.players if p.id != player.id)
-        occupied = state.rep.pawn_positions[opponent.id]
-        result = []
-        for near in graph[start]:
-            if near != occupied:
-                result.append(near)
-                continue
-            dr, dc = near[0]-start[0], near[1]-start[1]
-            beyond = (near[0]+dr, near[1]+dc)
-            if beyond in graph[near]:
-                result.append(beyond)
-            else:
-                for dest in graph[near]:
-                    if (dest[0]-near[0])*dr + (dest[1]-near[1])*dc == 0:
-                        result.append(dest)
-        return result
+        return state._destinations(player)
 
     def _features(self, state, player):
         """distance BFS ignorant le pion adverse.
@@ -321,7 +327,7 @@ class MyPlayer(PlayerQuoridor):
 
     def _prepare(self, current_state, remaining_time):
         self._started = perf_counter()
-        self._deadline = self._started + min(self._max_seconds, max(0.0, float(remaining_time))/60)
+        self._deadline = self._started + min(self._max_seconds, max(0.0, float(remaining_time))/40)
         self._me = current_state.active_player.id
         me = next(p for p in current_state.players if p.id == self._me)
         opponent = next(p for p in current_state.players if p.id != self._me)
@@ -348,11 +354,14 @@ class MyPlayer(PlayerQuoridor):
         if not state.apply_action(best).is_done():
             try:
                 choices = self._children(state)
-                best = choices[0][1]
+                # L'ordre decide des egalites : avancer plutot que reculer.
+                # Garder cet ordre aux iterations suivantes, car alpha-beta
+                # peut retourner une simple borne pour les autres coups.
+                choices.sort(key=lambda item: item[2]._shortest_path(self._players[0]))
+                best = max(choices, key=lambda item: item[0])[1]
                 self._stats['completed_depth'] = 1
                 for depth in count(2):  # continuer tant que le budget permet un niveau complet
                     iteration_best, iteration_score = best, float('-inf')
-                    choices.sort(key=lambda item: item[1].data != best.data)
                     for _, action, child in choices:
                         score = self._search(child, depth-1, iteration_score, float('inf'))
                         if score > iteration_score:
