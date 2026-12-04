@@ -9,12 +9,16 @@ from game_state_quoridor import GameStateQuoridor
 from player_quoridor import PlayerQuoridor
 
 class _TimeUp(Exception):
+    """Signal interne pour interrompre la recherche à l'expiration du budget temps."""
     pass
 
 class _SearchState(GameStateQuoridor):
+    """Wrapper léger de GameStateQuoridor avec mise en cache du graphe et des distances."""
+
     def _graph(self):
         if hasattr(self, '_adjacency'):
             return self._adjacency
+        # Le graphe d'adjacence ne dépend que de la disposition des murs, pas des pions.
         key = (self.rep.dimension, frozenset(self.rep.walls))
         shared = getattr(self, '_shared', None)
         if shared is not None and key in shared['graphs']:
@@ -42,13 +46,13 @@ class _SearchState(GameStateQuoridor):
         self._distances = {}
         if shared is not None:
             shared['graph_builds'] += 1
-            # Limite du nombre de topologies gardees en memoire.
             if len(shared['graphs']) >= 512:
                 shared['graphs'].pop(next(iter(shared['graphs'])))
             shared['graphs'][key] = (graph, self._distances)
         return graph
 
     def _destinations(self, player):
+        """Retourne les cases accessibles pour player en tenant compte des sauts sur l'adversaire."""
         graph = self._graph()
         start = self.rep.pawn_positions[player.id]
         opponent = next(p for p in self.players if p.id != player.id)
@@ -63,6 +67,7 @@ class _SearchState(GameStateQuoridor):
             if beyond in graph[near]:
                 result.append(beyond)
             else:
+                # Saut latéral uniquement si le passage droit derrière l'adversaire est bloqué.
                 for dest in graph[near]:
                     if (dest[0]-near[0])*dr + (dest[1]-near[1])*dc == 0:
                         result.append(dest)
@@ -73,11 +78,13 @@ class _SearchState(GameStateQuoridor):
                 for dest in self._destinations(self.active_player)]
 
     def _shortest_path(self, player):
+        """Calcule la distance BFS vers la rangée cible en ignorant le pion adverse."""
         if not hasattr(self, '_distances'):
             self._distances = {}
         goal = player.get_goal_row()
         if goal not in self._distances:
             graph = self._graph()
+            # BFS multi-sources depuis la ligne d'arrivée pour obtenir toutes les distances en une passe.
             distances = {(goal, c): 0 for c in range(self.rep.dimension)}
             queue = deque(distances)
             while queue:
@@ -90,6 +97,7 @@ class _SearchState(GameStateQuoridor):
         return self._distances[goal].get(self.rep.pawn_positions[player.id])
 
     def apply_action(self, action):
+        """Produit un nouvel état enfant sans muter l'état courant."""
         positions = dict(self.rep.pawn_positions)
         remaining = dict(self.rep.remaining_walls)
         walls = self.rep.walls
@@ -108,7 +116,6 @@ class _SearchState(GameStateQuoridor):
             child._adjacency = self._graph()
             child._distances = getattr(self, '_distances', {})
         else:
-            # Un mur retire seulement deux aretes : conserver toutes les autres.
             key = (board.dimension, frozenset(walls))
             shared = child._shared
             cached = shared['graphs'].get(key) if shared is not None else None
@@ -116,6 +123,7 @@ class _SearchState(GameStateQuoridor):
                 shared['graph_hits'] += 1
                 child._adjacency, child._distances = cached
             else:
+                # Copie superficielle du graphe : les tuples de voisins sont immuables et partageables.
                 graph = self._graph().copy()
                 r, c = dest
                 edges = ([((r-1,c+i),(r,c+i)) for i in (0,1)] if kind == 'horizontal'
@@ -132,6 +140,7 @@ class _SearchState(GameStateQuoridor):
         return child
 
     def _is_wall_legal(self, wall):
+        """Vérifie la réserve, la géométrie, l'absence de chevauchement et l'existence d'un chemin."""
         n = self.rep.dimension
         if self.rep.remaining_walls[self.active_player.id] <= 0:
             return False
@@ -148,6 +157,7 @@ class _SearchState(GameStateQuoridor):
                          Wall(r+1, c-1, Orientation.HORIZONTAL))
         if any(w in self.rep.walls for w in conflicts):
             return False
+        # Test de connectivité en dernier car il est plus coûteux que les filtres géométriques.
         action = StatelessAction({'type': 'horizontal' if orient == Orientation.HORIZONTAL else 'vertical',
                                   'destination': (r, c)})
         child = self.apply_action(action)
@@ -155,11 +165,7 @@ class _SearchState(GameStateQuoridor):
 
 
 class MyPlayer(PlayerQuoridor):
-    """V5 : deplacements sur le graphe, priorite a la progression en cas
-    d'egalite et davantage de temps pour approfondir la recherche.
-
-    la selection des murs et les poids d'evaluation restent ceux de la V4.
-    """
+    """Agent Quoridor V5 basé sur une recherche alpha-bêta à approfondissement itératif."""
 
     def __init__(self, piece_type, goal_row=0, name='V5', *args, **kwargs):
         super().__init__(piece_type, goal_row, name, *args, **kwargs)
@@ -175,8 +181,7 @@ class MyPlayer(PlayerQuoridor):
         return state._destinations(player)
 
     def _features(self, state, player):
-        """distance BFS ignorant le pion adverse.
-        """
+        """Calcule la meilleure distance avec sauts, le nombre d'options et un gain immédiat."""
         raw_distance = state._shortest_path(player)
         distances = state._distances[player.get_goal_row()]
         moves = self._moves_for(state, player)
@@ -189,13 +194,13 @@ class MyPlayer(PlayerQuoridor):
         return best, options, immediate_win
 
     def _evaluate(self, state):
+        """Évalue state du point de vue de self._me (positif = favorable)."""
         self._stats['evaluations'] += 1
         me, opponent = self._players
         for player, sign in ((me, 1), (opponent, -1)):
             if state.rep.pawn_positions[player.id][0] == player.get_goal_row():
+                # Pénalise légèrement les fins tardives pour préférer les victoires rapides.
                 return sign * (100000-state.step)
-        # Le pion adverse bouge : ne pas compter un saut hypothetique futur
-        # comme un gain permanent de distance pour les deux joueurs.
         mine = state._shortest_path(me)
         theirs = state._shortest_path(opponent)
         active = state.active_player
@@ -209,13 +214,14 @@ class MyPlayer(PlayerQuoridor):
         return 100*(theirs-mine) + value
 
     def _position_key(self, state):
+        # state.step est inclus car les scores terminaux dépendent de la profondeur/étape atteinte.
         return (state.rep.dimension, state.step, state.active_player.id,
                 tuple(state.rep.pawn_positions[p.id] for p in self._players),
                 tuple(state.rep.remaining_walls[p.id] for p in self._players),
                 frozenset(state.rep.walls))
 
     def _murs_sur_trajet(self, state):
-        """Placements qui coupent au moins un passage d'un court trajet adverse."""
+        """Retourne les murs susceptibles d'intercepter un plus court chemin de l'adversaire."""
         adversaire = state.compute_next_player()
         state._shortest_path(adversaire)
         distance = state._distances[adversaire.get_goal_row()]
@@ -234,6 +240,7 @@ class MyPlayer(PlayerQuoridor):
         return murs
 
     def _children(self, state):
+        """Génère, filtre et ordonne les coups candidats (déplacements et murs) pour state."""
         position = self._position_key(state)
         cached = self._successors.get(position)
         if cached is not None:
@@ -253,6 +260,7 @@ class MyPlayer(PlayerQuoridor):
                 return [(score, action, child)]
             moves.append((score, action, child))
         if state.rep.remaining_walls[state.active_player.id] > 0:
+            # À la racine on évalue tous les murs légaux ; plus bas on cible l'axe d'avancée adverse.
             cibles = None if state.step == self._root_step else self._murs_sur_trajet(state)
             n = state.rep.dimension
             for orient in Orientation:
@@ -270,7 +278,6 @@ class MyPlayer(PlayerQuoridor):
                             child = state.apply_action(action)
                             walls.append((self._evaluate(child), action, child))
         walls.sort(key=lambda item: item[0], reverse=maximizing)
-        # Plus de largeur a la racine, sans multiplier tous les niveaux.
         width = 16 if state.step == self._root_step else self._wall_width
         choices = moves + walls[:width]
         choices.sort(key=lambda item: item[0], reverse=maximizing)
@@ -282,12 +289,12 @@ class MyPlayer(PlayerQuoridor):
         return choices
 
     def _search(self, state, depth, alpha, beta):
+        """Recherche alpha-bêta bornée en profondeur avec table de transposition."""
         self._check_time()
         self._stats['nodes'] += 1
         if depth == 0 or state.is_done():
             return self._evaluate(state)
         position = self._position_key(state)
-        # Profondeur exacte
         key = (position, depth)
         alpha_initial, beta_initial = alpha, beta
         entry = self._table.get(key) if self._use_tt else None
@@ -326,6 +333,7 @@ class MyPlayer(PlayerQuoridor):
         return value
 
     def _prepare(self, current_state, remaining_time):
+        """Initialise le budget temps, les caches de recherche et les statistiques du tour."""
         self._started = perf_counter()
         self._deadline = self._started + min(self._max_seconds, max(0.0, float(remaining_time))/40)
         self._me = current_state.active_player.id
@@ -344,19 +352,19 @@ class MyPlayer(PlayerQuoridor):
         return state
 
     def compute_action(self, current_state, remaining_time=15*60, **kwargs):
+        """Choisit une action sous contrainte de temps via approfondissement itératif."""
         state = self._prepare(current_state, remaining_time)
         moves = state._legal_moves()
         if not moves:
             return next(current_state.generate_possible_stateless_actions())
-        # Repli disponible
+        # Repli sûr évalué immédiatement en cas d'expiration du temps avant la fin de la profondeur 1.
         fallback = max(moves, key=lambda a: self._evaluate(state.apply_action(a)))
         best = fallback
         if not state.apply_action(best).is_done():
             try:
                 choices = self._children(state)
-                # L'ordre decide des egalites : avancer plutot que reculer.
-                # Garder cet ordre aux iterations suivantes, car alpha-beta
-                # peut retourner une simple borne pour les autres coups.
+                # Trie d'abord par distance restante pour briser les égalités vers l'avant, et conserve
+                # cet ordre fixe lors des itérations suivantes pour éviter des biais d'élagage.
                 choices.sort(key=lambda item: item[2]._shortest_path(self._players[0]))
                 best = max(choices, key=lambda item: item[0])[1]
                 self._stats['completed_depth'] = 1
@@ -372,6 +380,7 @@ class MyPlayer(PlayerQuoridor):
                         break
             except _TimeUp:
                 pass
+        # Garde-fou final contre l'état moteur d'origine avant de poser un mur.
         if best.data['type'] != 'move':
             orient = Orientation.HORIZONTAL if best.data['type'] == 'horizontal' else Orientation.VERTICAL
             if not current_state._is_wall_legal(Wall(*best.data['destination'], orient)):
